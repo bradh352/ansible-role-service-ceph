@@ -218,13 +218,13 @@
 # first and skip the pull when it's already present.
 - name: "Check if ceph container image is already present"
   ansible.builtin.command: >
-    podman image exists {{ ceph_container_image }}:v{{ ceph_version }}
+    podman image exists {{ ceph_container_image }}:{{ ceph_container_tag }}
   register: _ceph_image_present
   changed_when: false
   failed_when: false
 
 - name: "Pre-pull ceph container image on all nodes"
   ansible.builtin.command: >
-    cephadm --image {{ ceph_container_image }}:v{{ ceph_version }} pull
+    cephadm --image {{ ceph_container_image }}:{{ ceph_container_tag }} pull
   when: _ceph_image_present.rc != 0
   changed_when: true

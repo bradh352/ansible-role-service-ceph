@@ -48,7 +48,7 @@
 
 - name: "Pass {{ _normalize_pass }}: redeploy mismatched daemons"
   ansible.builtin.command: >
-    ceph orch daemon redeploy {{ item }} {{ ceph_container_image }}:v{{ ceph_version }}
+    ceph orch daemon redeploy {{ item }} {{ ceph_container_image }}:{{ ceph_container_tag }}
   loop: "{{ _pass_misplaced }}"
   when: _pass_misplaced | length > 0
   delegate_to: "{{ ceph_bootstrap_node }}"

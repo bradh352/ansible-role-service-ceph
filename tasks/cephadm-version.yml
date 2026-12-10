@@ -70,7 +70,7 @@
           After migration completes you may bump ceph_version to trigger an upgrade.
       when: ceph_deployment_mode == 'legacy'
 
-    # --- cephadm mode: upgrade if any daemon is off the target version ---
+    # --- cephadm mode: upgrade if any daemon is off the target image ---
 
     - name: "Cephadm: query orchestrator upgrade status"
       ansible.builtin.command: ceph orch upgrade status --format json
@@ -79,16 +79,100 @@
       failed_when: _upgrade_status_check.rc not in [0, 2]
       when: ceph_deployment_mode == 'cephadm'
 
-    # `| default('{}')` alone does NOT substitute for an empty string --
-    # only for an undefined value -- so an rc=2 status call with no stdout
-    # used to blow up `from_json`. The second argument makes `default`
-    # fire on any falsy value.
+    # A version check alone misses a change of image within one release:
+    # pointing `ceph_container_tag` at a custom build of the running version
+    # (or back at upstream) leaves `ceph versions` unchanged. The run would
+    # then skip the orchestrated upgrade and cephadm-normalize-images.yml
+    # would redeploy every daemon at once -- no ordering, no `ok-to-stop`.
+    # Compare image IDs (content hashes; see cephadm-normalize-images.yml for
+    # why not names) so that case goes through `ceph orch upgrade` too.
+    #
+    # `ceph orch upgrade check` would give the same answer, but it refuses to
+    # run while any host is in maintenance, which would fail every play during
+    # routine host maintenance. It is still used below, only when an upgrade
+    # is about to start.
+    #
+    # Only daemon types that `ceph orch upgrade` moves onto the Ceph image are
+    # compared: cephadm's CEPH_IMAGE_TYPES that are also in CEPH_UPGRADE_ORDER
+    # (src/pybind/mgr/cephadm/utils.py). Monitoring-stack, nvmeof and smb
+    # daemons run other images, and node-proxy runs the Ceph image but is
+    # never upgraded. Counting any of them would start an upgrade on every
+    # run (and fail the post-upgrade image check below).
+    - name: "Cephadm: list the daemon types that run the Ceph image"
+      ansible.builtin.set_fact:
+        _ceph_image_daemon_types:
+          - mgr
+          - mon
+          - crash
+          - osd
+          - mds
+          - rgw
+          - rbd-mirror
+          - cephfs-mirror
+          - ceph-exporter
+          - iscsi
+          - nfs
+      when: ceph_deployment_mode == 'cephadm'
+
+    # cephadm-prereqs.yml pulls the target image only on hosts in the play.
+    # On a `--limit` run that excludes the bootstrap node it is not there yet.
+    # A tag that is already present is not re-pulled, so this ID is whatever
+    # the local copy holds; the upgrade check below cross-checks it against
+    # what cephadm resolves from the registry.
+    - name: "Cephadm: check the target image is present on the bootstrap node"
+      ansible.builtin.command: >
+        podman image exists {{ ceph_container_image }}:{{ ceph_container_tag }}
+      register: _upgrade_target_present
+      changed_when: false
+      failed_when: false
+      when: ceph_deployment_mode == 'cephadm'
+
+    - name: "Cephadm: pull the target image on the bootstrap node"
+      ansible.builtin.command: >
+        cephadm --image {{ ceph_container_image }}:{{ ceph_container_tag }} pull
+      changed_when: true
+      when:
+        - ceph_deployment_mode == 'cephadm'
+        - _upgrade_target_present.rc != 0
+
+    - name: "Cephadm: resolve the target image ID"
+      ansible.builtin.command: >
+        podman image inspect {{ ceph_container_image }}:{{ ceph_container_tag }}
+        --format {{ '{{' }}.Id{{ '}}' }}
+      register: _upgrade_target_image_id
+      changed_when: false
+      when: ceph_deployment_mode == 'cephadm'
+
+    - name: "Cephadm: read the image each daemon is running"
+      ansible.builtin.command: ceph orch ps --format json
+      register: _upgrade_orch_ps
+      changed_when: false
+      when: ceph_deployment_mode == 'cephadm'
+
+    - name: "Cephadm: find Ceph daemons that are not on the target image"
+      ansible.builtin.set_fact:
+        _ceph_image_drift: >-
+          {{ (_upgrade_orch_ps.stdout | from_json)
+             | selectattr('daemon_type', 'in', _ceph_image_daemon_types)
+             | selectattr('container_image_id', 'defined')
+             | rejectattr('container_image_id', 'equalto', _upgrade_target_image_id.stdout | trim)
+             | map(attribute='daemon_name') | list }}
+      when: ceph_deployment_mode == 'cephadm'
+
+    # Only JSON is parsed. An rc=2 status call has no stdout, and from Tentacle
+    # (20.x) on `ceph orch upgrade status` ignores `--format json` when no
+    # upgrade is running and prints "There are no upgrades in progress
+    # currently." Both mean idle, so anything not starting with `{` reads as
+    # `{}`. The same applies to every other read of this command.
     - name: "Cephadm: determine what this run has to do"
       ansible.builtin.set_fact:
-        _ceph_upgrade_needed: "{{ _ceph_deployed_vers != [ceph_version] }}"
+        _ceph_upgrade_needed: >-
+          {{ _ceph_deployed_vers != [ceph_version] or _ceph_image_drift | length > 0 }}
         _ceph_upgrade_in_progress: >-
-          {{ (_upgrade_status_check.stdout | default('') | trim | default('{}', true)
-              | from_json).in_progress | default(false) | bool }}
+          {{ ((_upgrade_status_out | from_json) if _upgrade_status_out.startswith('{') else {}
+             ).in_progress | default(false) | bool }}
+      vars:
+        _upgrade_status_out: "{{ _upgrade_status_check.stdout | default('') | trim }}"
       when: ceph_deployment_mode == 'cephadm'
 
     # -------------------------------------------------------------------
@@ -131,7 +215,9 @@
           - _standbys | length > 0
         fail_msg: >-
           Refusing to start a Ceph upgrade
-          ({{ _ceph_deployed_vers | join(', ') }} -> {{ ceph_version }}).
+          ({{ _ceph_deployed_vers | join(', ') }} -> {{ ceph_version }},
+          image {{ ceph_container_image }}:{{ ceph_container_tag }};
+          {{ _ceph_image_drift | length }} daemon(s) on another image).
           health={{ _st.health.status }} (allowed: {{ ceph_upgrade_allowed_health | join(', ') }});
           OSDs up/in/total={{ _st.osdmap.num_up_osds }}/{{ _st.osdmap.num_in_osds }}/{{ _st.osdmap.num_osds }};
           standby mgr daemons={{ _standbys | length }};
@@ -155,15 +241,56 @@
     # where it is still free to fix.
     - name: "Cephadm: dry-run the upgrade against the target image"
       ansible.builtin.command: >
-        ceph orch upgrade check --image {{ ceph_container_image }}:v{{ ceph_version }}
+        ceph orch upgrade check --image {{ ceph_container_image }}:{{ ceph_container_tag }}
       register: _upgrade_precheck
       changed_when: false
-      # `upgrade check` reports an unusable image as an `error` key in its
-      # JSON payload rather than a non-zero exit status.
+      # `upgrade check` answers with exit status 0 when it rejects the image,
+      # in plain text ("Incompatible upgrade: ...", "Unable to extract ceph
+      # version ..."), and non-zero for orchestrator errors such as hosts in
+      # maintenance. Only a JSON reply passes; an `error` key is rejected too,
+      # in case a later release reports pull failures that way.
       failed_when: >-
         _upgrade_precheck.rc != 0 or
-        'error' in (_upgrade_precheck.stdout | default('') | trim
-                    | default('{}', true) | from_json)
+        not (_upgrade_precheck.stdout | default('') | trim).startswith('{') or
+        'error' in (_upgrade_precheck.stdout | trim | from_json)
+      when:
+        - ceph_deployment_mode == 'cephadm'
+        - ceph_upgrade_precheck | bool
+        - _ceph_upgrade_needed
+        - not _ceph_upgrade_in_progress
+
+    # With `ceph_container_tag` the image no longer follows from
+    # `ceph_version`, so check that the two agree before restarting anything.
+    # Otherwise a tag pointing at another release (or a stale `ceph_version`)
+    # would run the whole upgrade and only then trip the post-upgrade version
+    # assert.
+    #
+    # Also check that cephadm resolves the tag (it pulls from the registry on
+    # the first inventory host) to the same image ID this role compared
+    # against. They differ when the tag was re-pushed and the bootstrap node
+    # still holds the old content; the upgrade would then land on an image
+    # the post-upgrade check doesn't expect.
+    - name: "Cephadm: assert the target image is ceph_version and the expected image"
+      ansible.builtin.assert:
+        that:
+          - >-
+            (' ' ~ ceph_version ~ ' ') in
+            (' ' ~ _check.target_version | default('') ~ ' ')
+          - >-
+            (_check.target_id | default('') | regex_replace('^sha256:', ''))
+            == (_upgrade_target_image_id.stdout | trim | regex_replace('^sha256:', ''))
+        fail_msg: >-
+          {{ ceph_container_image }}:{{ ceph_container_tag }} resolves to image
+          {{ _check.target_id | default('?') }} reporting
+          "{{ _check.target_version | default('no version') }}". Expected
+          ceph_version={{ ceph_version }} on image
+          {{ _upgrade_target_image_id.stdout | trim }} (the bootstrap node's
+          local copy of the tag). A version mismatch means ceph_version or
+          ceph_container_tag is wrong. An image mismatch means the tag was
+          re-pushed: push a new tag instead, or `podman pull` it on the
+          bootstrap node if the new content is intended.
+      vars:
+        _check: "{{ _upgrade_precheck.stdout | trim | from_json }}"
       when:
         - ceph_deployment_mode == 'cephadm'
         - ceph_upgrade_precheck | bool
@@ -184,7 +311,7 @@
 
     - name: "Cephadm: start the rolling upgrade"
       ansible.builtin.command: >
-        ceph orch upgrade start --image {{ ceph_container_image }}:v{{ ceph_version }}
+        ceph orch upgrade start --image {{ ceph_container_image }}:{{ ceph_container_tag }}
       register: _upgrade_started
       changed_when: true
       when:
@@ -210,8 +337,9 @@
       ansible.builtin.command: ceph orch upgrade status --format json
       register: _upgrade_wait
       vars:
+        _upgrade_wait_out: "{{ _upgrade_wait.stdout | default('') | trim }}"
         _st: >-
-          {{ _upgrade_wait.stdout | default('') | trim | default('{}', true) | from_json }}
+          {{ (_upgrade_wait_out | from_json) if _upgrade_wait_out.startswith('{') else {} }}
       until: >-
         not (_st.in_progress | default(false) | bool) or
         (_st.is_paused | default(false) | bool)
@@ -242,8 +370,9 @@
           `ceph osd pool unset noautoscale` if you abandon the upgrade.
           {% endif %}
       vars:
+        _upgrade_wait_out: "{{ _upgrade_wait.stdout | default('') | trim }}"
         _st: >-
-          {{ _upgrade_wait.stdout | default('') | trim | default('{}', true) | from_json }}
+          {{ (_upgrade_wait_out | from_json) if _upgrade_wait_out.startswith('{') else {} }}
       when:
         - ceph_deployment_mode == 'cephadm'
         - _upgrade_wait is defined
@@ -281,6 +410,44 @@
           {{ ((_ceph_versions_post.stdout | from_json).overall | default({}) | list)
              | map('regex_search', '[0-9]+\.[0-9]+\.[0-9]+')
              | select('string') | unique | sort }}
+      when:
+        - ceph_deployment_mode == 'cephadm'
+        - _ceph_upgrade_active | default(false) | bool
+
+    # The version assert above cannot tell whether a same-version image change
+    # finished. It also passes when an operator ran `ceph orch upgrade stop`
+    # midway, or when this run only waited out an older upgrade to a
+    # different image. Either way cephadm-normalize-images.yml would then
+    # `ceph orch daemon redeploy` every leftover daemon at once. Re-check the
+    # image IDs and stop here instead.
+    - name: "Cephadm: re-read daemon images after the upgrade"
+      ansible.builtin.command: ceph orch ps --format json
+      register: _upgrade_orch_ps_post
+      changed_when: false
+      when:
+        - ceph_deployment_mode == 'cephadm'
+        - _ceph_upgrade_active | default(false) | bool
+
+    - name: "Cephadm: assert every Ceph daemon is on the target image"
+      ansible.builtin.assert:
+        that: _post_drift | length == 0
+        fail_msg: >-
+          The orchestrator reports no upgrade in progress, but
+          {{ _post_drift | length }} Ceph daemon(s) are not on
+          {{ ceph_container_image }}:{{ ceph_container_tag }}
+          ({{ _post_drift[:10] | join(', ') }}{{ ' ...' if _post_drift | length > 10 else '' }}).
+          Either the upgrade was stopped, or this run waited on an upgrade to a
+          different image. Check `ceph orch upgrade status` and `ceph orch ps`;
+          re-running the role starts an orchestrated upgrade to the configured
+          image. Refusing to continue: image normalization would redeploy all
+          of these daemons at once.
+      vars:
+        _post_drift: >-
+          {{ (_upgrade_orch_ps_post.stdout | from_json)
+             | selectattr('daemon_type', 'in', _ceph_image_daemon_types)
+             | selectattr('container_image_id', 'defined')
+             | rejectattr('container_image_id', 'equalto', _upgrade_target_image_id.stdout | trim)
+             | map(attribute='daemon_name') | list }}
       when:
         - ceph_deployment_mode == 'cephadm'
         - _ceph_upgrade_active | default(false) | bool

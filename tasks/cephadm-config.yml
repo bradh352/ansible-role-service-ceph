@@ -10,7 +10,7 @@
 - name: "Pin cluster container image (including version tag)"
   ansible.builtin.command: >
     ceph config set mgr mgr/cephadm/container_image_base
-    {{ ceph_container_image }}:v{{ ceph_version }}
+    {{ ceph_container_image }}:{{ ceph_container_tag }}
   changed_when: false
 
 - name: "Apply global ceph cluster config"

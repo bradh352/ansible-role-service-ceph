@@ -102,6 +102,22 @@ framework. All daemons run as OCI containers managed by podman.
 * `ceph_container_image`: Container image path, without the tag. Default:
   `quay.io/ceph/ceph`. Override this when using a private registry mirror
   (see *Using a private registry mirror* below).
+* `ceph_container_tag`: Tag of `ceph_container_image` to deploy. Default:
+  `v{{ ceph_version }}`. Override it to run a custom build of the same
+  release, e.g. upstream `v20.2.3` plus a backported fix, pushed as
+  `registry.example.com/ceph:v20.2.3-myfix`. `ceph_version` must still be the
+  version that image reports. On an existing cephadm cluster, **changing the
+  tag also triggers a rolling `ceph orch upgrade`** even when the version is
+  unchanged: the role compares each daemon's running image ID against the
+  target, not just its version. Revert it to the default to go back to the
+  upstream image the same way. Treat such tags as immutable: the role
+  doesn't notice a re-pushed tag (it compares against the bootstrap node's
+  local copy), and fails the upgrade pre-check if cephadm resolves the tag to
+  different content. For a custom
+  build, set only `ceph_container_image` and `ceph_container_tag`; leave
+  `ceph_container_registry` at `quay.io`. Changing it installs a
+  registries.conf mirror that redirects every `quay.io/ceph/*` pull into
+  the directory holding `ceph_container_image`.
 * `ceph_cephadm_user`: System user created on all nodes that cephadm uses
   for SSH management. Defaults to `cephadm`. This user is given passwordless
   sudo on all cluster nodes and holds the SSH keypair used for inter-node
@@ -301,8 +317,9 @@ assertions at the start of each run enforce this automatically.
 
 ### Upgrading Ceph version after migration
 
-After migration is complete, upgrade by bumping `ceph_version` in your group
-vars and re-running the playbook:
+After migration is complete, upgrade by bumping `ceph_version` (or, for a
+custom build of the same release, `ceph_container_tag`) in your group vars and
+re-running the playbook:
 
 ```yaml
 ceph_version: "20.2.3"   # or the next release
@@ -312,7 +329,8 @@ ceph_version: "20.2.3"   # or the next release
 ansible-playbook deploy.yml --tags ceph
 ```
 
-The role detects that one or more daemons differ from `ceph_version`, asserts
+The role detects that one or more daemons differ from `ceph_version` or run a
+different image than the configured one, asserts
 the cluster is fit to upgrade, runs
 `ceph orch upgrade start --image quay.io/ceph/ceph:v20.2.3`, and polls until the
 upgrade is complete before proceeding. The rolling restart is performed by the

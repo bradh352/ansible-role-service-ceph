@@ -5,6 +5,11 @@ ceph_prometheus: false
 
 ceph_version: "19.2.3"
 ceph_container_image: "quay.io/ceph/ceph"
+# Tag of `ceph_container_image` to run. Override it only to run a locally
+# built image (e.g. an upstream release plus a backported fix) whose tag is not
+# `v<ceph_version>`. `ceph_version` must still match the version the image
+# reports; see README.md.
+ceph_container_tag: "v{{ ceph_version }}"
 ceph_cephadm_user: "cephadm"
 
 # --- Upgrade orchestration (see cephadm-version.yml and UPGRADING.md) ---
